@@ -30,6 +30,18 @@
 volatile uint32_t sys_tick = 0;           /* 系统滴答计数器（ms） */
 volatile uint8_t sensor_read_flag = 0;     /* 传感器读取标志 */
 volatile uint8_t mqtt_publish_flag = 0;    /* MQTT发布标志 */
+volatile uint8_t connection_check_flag = 0; /* 连接检查标志（每3秒） */
+volatile uint8_t pump_check_flag = 0;      /* 水泵检查标志（每100ms） */
+
+/* 全局状态变量定义（config.h中声明为extern） */
+DeviceStatus_t g_device_status;            /* 设备状态 */
+/* 注意: g_sensor_data 已在 sensor.c 中定义 */
+
+/* STM32F1 96位唯一ID地址 */
+#define UNIQUE_ID_BASE      ((uint32_t)0x1FFFF7E8)
+#define UNIQUE_ID_0         (*(__IO uint32_t *)(UNIQUE_ID_BASE + 0x00))
+#define UNIQUE_ID_1         (*(__IO uint32_t *)(UNIQUE_ID_BASE + 0x04))
+#define UNIQUE_ID_2         (*(__IO uint32_t *)(UNIQUE_ID_BASE + 0x08))
 
 /* 函数声明 */
 void SystemClock_Config(void);
@@ -39,6 +51,8 @@ void USART2_Config(void);
 void TIM2_Config(void);
 void Delay_ms(uint32_t ms);
 void Delay_us(uint32_t us);
+void Generate_Unique_ClientID(char *buffer, uint8_t max_len);
+void Connection_Manager(void);
 
 /**
   * @brief  主函数
@@ -57,8 +71,21 @@ int main(void)
     /* 使能所有中断 */
     __enable_irq();
     
+    /* 初始化全局状态变量 */
+    memset(&g_device_status, 0, sizeof(g_device_status));
+    memset(&g_sensor_data, 0, sizeof(g_sensor_data));
+    
+    /* 设置默认传感器值 */
+    g_sensor_data.temperature = 25.0f;
+    g_sensor_data.humidity = 50.0f;
+    g_sensor_data.soil_moisture = 50;
+    g_sensor_data.soil_moisture_adc = 2048;
+    
+    /* 初始化MQTT配置（MQTT_Init会读取config.h默认值） */
+    MQTT_Init();
+    
     printf("\r\n========================================\r\n");
-    printf("   STM32 智能灌溉系统 v1.0.0\r\n");
+    printf("   STM32 智能灌溉系统 v1.0.1\r\n");
     printf("========================================\r\n");
     printf("系统初始化完成...\r\n");
     
@@ -80,35 +107,45 @@ int main(void)
     
     printf("\r\n[2/5] 连接WiFi网络...\r\n");
     printf("  网络名称: %s\r\n", WIFI_SSID);
-    if (ESP8266_ConnectAP(WIFI_SSID, WIFI_PASSWORD))
+    if (ESP8266_ConnectAP(WIFI_SSID, WIFI_PASSWORD) == ESP8266_OK)
     {
         printf("  -> WiFi连接成功！\r\n");
         printf("  -> IP地址: %s\r\n", ESP8266_GetIP());
+        g_device_status.wifi_connected = 1;
+        
+        /* 保存IP地址 */
+        strncpy(g_device_status.ip_address, ESP8266_GetIP(), sizeof(g_device_status.ip_address) - 1);
     }
     else
     {
-        printf("  -> [错误] WiFi连接失败！\r\n");
-        while (1)
-        {
-            LED_BLINK();
-            Delay_ms(200);
-        }
+        printf("  -> [警告] WiFi连接失败，但继续运行（后台将自动重连）\r\n");
+        g_device_status.wifi_connected = 0;
+        /* 不再死机，后台连接管理器会自动尝试重连 */
     }
     
     printf("\r\n[3/5] 连接MQTT Broker...\r\n");
+    
+    /* 生成基于芯片唯一ID的客户端ID */
+    char unique_client_id[32];
+    Generate_Unique_ClientID(unique_client_id, sizeof(unique_client_id));
+    
+    /* 更新设备状态中的设备ID */
+    strncpy(g_device_status.device_id, unique_client_id, sizeof(g_device_status.device_id) - 1);
+    
+    /* 更新MQTT配置中的客户端ID */
+    strncpy(g_mqtt_config.client_id, unique_client_id, sizeof(g_mqtt_config.client_id) - 1);
+    
     printf("  Broker地址: %s:%d\r\n", MQTT_BROKER, MQTT_PORT);
-    if (MQTT_Connect())
+    printf("  客户端ID: %s\r\n", unique_client_id);
+    
+    if (MQTT_ConnectWithConfig(&g_mqtt_config))
     {
         printf("  -> MQTT连接成功！\r\n");
     }
     else
     {
-        printf("  -> [错误] MQTT连接失败！\r\n");
-        while (1)
-        {
-            LED_BLINK();
-            Delay_ms(300);
-        }
+        printf("  -> [警告] MQTT连接失败，但继续运行（后台将自动重连）\r\n");
+        /* 不再死机，而是让后台连接管理器处理重连 */
     }
     
     printf("\r\n[4/5] 订阅控制主题...\r\n");
@@ -136,6 +173,20 @@ int main(void)
         /* 处理MQTT接收数据 */
         MQTT_Process();
         
+        /* 水泵超时检查（每100ms）：手动和自动模式都检查 */
+        if (pump_check_flag)
+        {
+            pump_check_flag = 0;
+            Pump_CheckTimeout();
+        }
+        
+        /* 连接管理器（每3秒）：独立的后台重连机制 */
+        if (connection_check_flag)
+        {
+            connection_check_flag = 0;
+            Connection_Manager();
+        }
+        
         /* 检查传感器读取标志（每2秒） */
         if (sensor_read_flag)
         {
@@ -150,24 +201,10 @@ int main(void)
         if (mqtt_publish_flag)
         {
             mqtt_publish_flag = 0;
-            Publish_Sensor_Data();        /* 发布传感器数据 */
-            
-            /* 检查MQTT连接状态，断开则重连 */
-            if (!MQTT_IsConnected())
+            /* 只有连接成功才发布数据 */
+            if (MQTT_IsConnected())
             {
-                printf("\r\n[警告] MQTT连接断开，尝试重连...\r\n");
-                if (MQTT_Connect())
-                {
-                    printf("  -> MQTT重连成功！\r\n");
-                    MQTT_Subscribe(MQTT_TOPIC_CONTROL);
-                }
-            }
-            
-            /* 检查WiFi连接状态 */
-            if (!ESP8266_IsConnected())
-            {
-                printf("\r\n[警告] WiFi连接断开，尝试重连...\r\n");
-                ESP8266_ConnectAP(WIFI_SSID, WIFI_PASSWORD);
+                Publish_Sensor_Data();    /* 发布传感器数据 */
             }
         }
         
@@ -409,10 +446,20 @@ void TIM2_IRQHandler(void)
 {
     static uint16_t sensor_timer = 0;      /* 传感器读取定时器 */
     static uint16_t mqtt_timer = 0;        /* MQTT发布定时器 */
+    static uint16_t connection_timer = 0;  /* 连接检查定时器 */
+    static uint16_t pump_timer = 0;        /* 水泵检查定时器 */
     
     if (TIM_GetITStatus(TIM2, TIM_IT_Update) != RESET)
     {
         sys_tick++;
+        
+        /* 水泵超时检查：每100ms */
+        pump_timer++;
+        if (pump_timer >= 100)
+        {
+            pump_timer = 0;
+            pump_check_flag = 1;
+        }
         
         /* 传感器读取：每2000ms（2秒） */
         sensor_timer++;
@@ -420,6 +467,14 @@ void TIM2_IRQHandler(void)
         {
             sensor_timer = 0;
             sensor_read_flag = 1;
+        }
+        
+        /* 连接检查：每3000ms（3秒） */
+        connection_timer++;
+        if (connection_timer >= 3000)
+        {
+            connection_timer = 0;
+            connection_check_flag = 1;
         }
         
         /* MQTT发布：每5000ms（5秒） */
@@ -486,4 +541,184 @@ void Publish_Sensor_Data(void) __attribute__((weak));
 void Publish_Sensor_Data(void)
 {
     /* 弱函数，实际实现在mqtt.c中 */
+}
+
+/**
+  * @brief  生成基于芯片唯一ID的客户端ID
+  * @param  buffer: 输出缓冲区
+  * @param  max_len: 缓冲区最大长度
+  * @note   STM32F1的96位唯一ID分为3个32位寄存器
+  *         生成格式: Irrigation_XXXXXX (XXXXXX为ID的后6位十六进制)
+  */
+void Generate_Unique_ClientID(char *buffer, uint8_t max_len)
+{
+    uint32_t id0, id1, id2;
+    uint32_t short_id;
+    
+    if (buffer == NULL || max_len < 16)
+    {
+        return;
+    }
+    
+    /* 读取96位唯一ID */
+    id0 = UNIQUE_ID_0;
+    id1 = UNIQUE_ID_1;
+    id2 = UNIQUE_ID_2;
+    
+    /* 取部分位做短ID（避免太长）：
+     * 异或所有ID，取低24位生成6位十六进制字符
+     */
+    short_id = (id0 ^ id1 ^ id2) & 0x00FFFFFF;
+    
+    /* 生成客户端ID: Irrigation_XXXXXX */
+    snprintf(buffer, max_len, "Irrigation_%06lX", (unsigned long)short_id);
+    
+    printf("\r\n[系统] 芯片唯一ID生成客户端ID: %s\r\n", buffer);
+    printf("  -> 完整ID: %08lX-%08lX-%08lX\r\n", 
+           (unsigned long)id0, (unsigned long)id1, (unsigned long)id2);
+}
+
+/**
+  * @brief  连接管理器（独立后台重连机制）
+  * @note   每3秒调用一次，处理WiFi和MQTT的断线重连
+  *         连接优先级：先连WiFi，WiFi连上后再连MQTT
+  */
+void Connection_Manager(void)
+{
+    static uint8_t reconnect_attempts = 0;      /* 连续重连尝试次数 */
+    static uint32_t last_connect_time = 0;      /* 上次连接尝试时间 */
+    
+    /* ========== 第一阶段：检查WiFi连接 ========== */
+    if (!ESP8266_IsConnected())
+    {
+        /* WiFi已断开 */
+        if (g_device_status.wifi_connected)
+        {
+            /* 刚刚断开 */
+            printf("\r\n[连接管理] WiFi已断开！\r\n");
+            g_device_status.wifi_connected = 0;
+            g_esp8266_wifi_connected = 0;
+            
+            /* WiFi断开时，MQTT也必然断开 */
+            if (g_mqtt_connected)
+            {
+                MQTT_Disconnect();
+                g_mqtt_connected = 0;
+                g_device_status.mqtt_connected = 0;
+            }
+            
+            reconnect_attempts = 0;
+        }
+        
+        /* 重连WiFi：有冷却时间，避免过于频繁尝试 */
+        uint32_t now = sys_tick;
+        
+        /* 重试间隔策略：
+         * 前3次：每3秒尝试一次
+         * 3次后：每10秒尝试一次
+         * 10次后：每30秒尝试一次
+         */
+        uint32_t retry_interval;
+        if (reconnect_attempts < 3)
+            retry_interval = 3000;
+        else if (reconnect_attempts < 10)
+            retry_interval = 10000;
+        else
+            retry_interval = 30000;
+        
+        if ((now - last_connect_time) >= retry_interval)
+        {
+            last_connect_time = now;
+            reconnect_attempts++;
+            
+            printf("\r\n[连接管理] 尝试WiFi重连 (第%d次)...\r\n", reconnect_attempts);
+            printf("  -> 间隔: %ds\r\n", retry_interval / 1000);
+            
+            if (ESP8266_ConnectAP(WIFI_SSID, WIFI_PASSWORD) == ESP8266_OK)
+            {
+                /* WiFi重连成功 */
+                printf("  -> WiFi重连成功！IP: %s\r\n", ESP8266_GetIP());
+                g_device_status.wifi_connected = 1;
+                g_esp8266_wifi_connected = 1;
+                
+                /* 更新IP地址到设备状态 */
+                strncpy(g_device_status.ip_address, ESP8266_GetIP(), sizeof(g_device_status.ip_address) - 1);
+                
+                /* 重置重连计数 */
+                reconnect_attempts = 0;
+            }
+            else
+            {
+                printf("  -> WiFi重连失败\r\n");
+            }
+        }
+        
+        /* WiFi没连上，不需要尝试MQTT */
+        return;
+    }
+    else
+    {
+        /* WiFi已连接，确保状态标志正确 */
+        if (!g_device_status.wifi_connected)
+        {
+            g_device_status.wifi_connected = 1;
+        }
+    }
+    
+    /* ========== 第二阶段：检查MQTT连接（WiFi已连接时） ========== */
+    if (!MQTT_IsConnected())
+    {
+        /* MQTT已断开 */
+        if (g_device_status.mqtt_connected)
+        {
+            /* 刚刚断开 */
+            printf("\r\n[连接管理] MQTT已断开！\r\n");
+            g_device_status.mqtt_connected = 0;
+            g_mqtt_connected = 0;
+        }
+        
+        /* 尝试重连MQTT */
+        static uint8_t mqtt_reconnect_attempts = 0;
+        static uint32_t last_mqtt_connect_time = 0;
+        
+        uint32_t now = sys_tick;
+        
+        /* MQTT重连间隔：每5秒尝试一次 */
+        if ((now - last_mqtt_connect_time) >= 5000)
+        {
+            last_mqtt_connect_time = now;
+            mqtt_reconnect_attempts++;
+            
+            printf("\r\n[连接管理] 尝试MQTT重连 (第%d次)...\r\n", mqtt_reconnect_attempts);
+            
+            if (MQTT_Connect() == MQTT_OK)
+            {
+                printf("  -> MQTT重连成功！\r\n");
+                g_mqtt_connected = 1;
+                g_device_status.mqtt_connected = 1;
+                
+                /* 重新订阅控制主题 */
+                printf("  -> 重新订阅控制主题...\r\n");
+                if (MQTT_Subscribe(MQTT_TOPIC_CONTROL) == MQTT_OK)
+                {
+                    printf("  -> 订阅成功！\r\n");
+                }
+                
+                /* 重置重连计数 */
+                mqtt_reconnect_attempts = 0;
+            }
+            else
+            {
+                printf("  -> MQTT重连失败\r\n");
+            }
+        }
+    }
+    else
+    {
+        /* MQTT已连接，确保状态标志正确 */
+        if (!g_device_status.mqtt_connected)
+        {
+            g_device_status.mqtt_connected = 1;
+        }
+    }
 }
