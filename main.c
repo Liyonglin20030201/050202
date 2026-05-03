@@ -578,147 +578,300 @@ void Generate_Unique_ClientID(char *buffer, uint8_t max_len)
            (unsigned long)id0, (unsigned long)id1, (unsigned long)id2);
 }
 
+/* ============================================
+   连接状态机定义
+   ============================================ */
+typedef enum
+{
+    CONN_ST_IDLE = 0,           /* 空闲：WiFi和MQTT都已连接 */
+    CONN_ST_WIFI_LOST,          /* WiFi已断开（刚刚检测到） */
+    CONN_ST_WIFI_WAIT_COOLDOWN, /* WiFi等待冷却时间 */
+    CONN_ST_WIFI_CONNECTING,    /* 正在连接WiFi */
+    CONN_ST_WIFI_CONNECTED,     /* WiFi刚连上，需要立即连MQTT */
+    CONN_ST_MQTT_LOST,          /* MQTT已断开（WiFi还在） */
+    CONN_ST_MQTT_WAIT_COOLDOWN, /* MQTT等待冷却时间 */
+    CONN_ST_MQTT_CONNECTING,    /* 正在连接MQTT */
+} ConnState_t;
+
 /**
-  * @brief  连接管理器（独立后台重连机制）
-  * @note   每3秒调用一次，处理WiFi和MQTT的断线重连
-  *         连接优先级：先连WiFi，WiFi连上后再连MQTT
+  * @brief  连接管理器（状态机版本）
+  * @note   设计原则：
+  *         1. 不频繁发AT查询（AT查询会阻塞）
+  *         2. 用"状态跳变"和"发布失败"来检测断开
+  *         3. WiFi连成功瞬间立即连MQTT，不等下一个周期
+  *         4. 重连有冷却时间，避免阻塞主循环
   */
 void Connection_Manager(void)
 {
-    static uint8_t reconnect_attempts = 0;      /* 连续重连尝试次数 */
-    static uint32_t last_connect_time = 0;      /* 上次连接尝试时间 */
+    static ConnState_t state = CONN_ST_IDLE;
+    static uint8_t wifi_retry_count = 0;
+    static uint8_t mqtt_retry_count = 0;
+    static uint32_t wait_start_time = 0;
     
-    /* ========== 第一阶段：检查WiFi连接 ========== */
-    if (!ESP8266_IsConnected())
-    {
-        /* WiFi已断开 */
-        if (g_device_status.wifi_connected)
-        {
-            /* 刚刚断开 */
-            printf("\r\n[连接管理] WiFi已断开！\r\n");
-            g_device_status.wifi_connected = 0;
-            g_esp8266_wifi_connected = 0;
-            
-            /* WiFi断开时，MQTT也必然断开 */
-            if (g_mqtt_connected)
-            {
-                MQTT_Disconnect();
-                g_mqtt_connected = 0;
-                g_device_status.mqtt_connected = 0;
-            }
-            
-            reconnect_attempts = 0;
-        }
-        
-        /* 重连WiFi：有冷却时间，避免过于频繁尝试 */
-        uint32_t now = sys_tick;
-        
-        /* 重试间隔策略：
-         * 前3次：每3秒尝试一次
-         * 3次后：每10秒尝试一次
-         * 10次后：每30秒尝试一次
-         */
-        uint32_t retry_interval;
-        if (reconnect_attempts < 3)
-            retry_interval = 3000;
-        else if (reconnect_attempts < 10)
-            retry_interval = 10000;
-        else
-            retry_interval = 30000;
-        
-        if ((now - last_connect_time) >= retry_interval)
-        {
-            last_connect_time = now;
-            reconnect_attempts++;
-            
-            printf("\r\n[连接管理] 尝试WiFi重连 (第%d次)...\r\n", reconnect_attempts);
-            printf("  -> 间隔: %ds\r\n", retry_interval / 1000);
-            
-            if (ESP8266_ConnectAP(WIFI_SSID, WIFI_PASSWORD) == ESP8266_OK)
-            {
-                /* WiFi重连成功 */
-                printf("  -> WiFi重连成功！IP: %s\r\n", ESP8266_GetIP());
-                g_device_status.wifi_connected = 1;
-                g_esp8266_wifi_connected = 1;
-                
-                /* 更新IP地址到设备状态 */
-                strncpy(g_device_status.ip_address, ESP8266_GetIP(), sizeof(g_device_status.ip_address) - 1);
-                
-                /* 重置重连计数 */
-                reconnect_attempts = 0;
-            }
-            else
-            {
-                printf("  -> WiFi重连失败\r\n");
-            }
-        }
-        
-        /* WiFi没连上，不需要尝试MQTT */
-        return;
-    }
-    else
-    {
-        /* WiFi已连接，确保状态标志正确 */
-        if (!g_device_status.wifi_connected)
-        {
-            g_device_status.wifi_connected = 1;
-        }
-    }
+    uint32_t now = sys_tick;
+    uint8_t action_taken = 1;  /* 是否执行了动作（用于状态机连续推进） */
     
-    /* ========== 第二阶段：检查MQTT连接（WiFi已连接时） ========== */
-    if (!MQTT_IsConnected())
+    /* 状态机循环：只要执行了动作且没有阻塞，就继续推进 */
+    while (action_taken)
     {
-        /* MQTT已断开 */
-        if (g_device_status.mqtt_connected)
+        action_taken = 0;
+        
+        switch (state)
         {
-            /* 刚刚断开 */
-            printf("\r\n[连接管理] MQTT已断开！\r\n");
-            g_device_status.mqtt_connected = 0;
-            g_mqtt_connected = 0;
-        }
-        
-        /* 尝试重连MQTT */
-        static uint8_t mqtt_reconnect_attempts = 0;
-        static uint32_t last_mqtt_connect_time = 0;
-        
-        uint32_t now = sys_tick;
-        
-        /* MQTT重连间隔：每5秒尝试一次 */
-        if ((now - last_mqtt_connect_time) >= 5000)
-        {
-            last_mqtt_connect_time = now;
-            mqtt_reconnect_attempts++;
-            
-            printf("\r\n[连接管理] 尝试MQTT重连 (第%d次)...\r\n", mqtt_reconnect_attempts);
-            
-            if (MQTT_Connect() == MQTT_OK)
+            /* ========================================
+               状态：IDLE - 正常运行，WiFi和MQTT都已连接
+               ======================================== */
+            case CONN_ST_IDLE:
             {
-                printf("  -> MQTT重连成功！\r\n");
-                g_mqtt_connected = 1;
-                g_device_status.mqtt_connected = 1;
+                /* 【关键】不主动发AT查询！
+                 * 靠下面两种方式检测断开：
+                 * 1. MQTT发布失败时，外部设置 g_mqtt_connected = 0
+                 * 2. 长时间没有数据通信时，才偶尔查一次
+                 */
                 
-                /* 重新订阅控制主题 */
-                printf("  -> 重新订阅控制主题...\r\n");
-                if (MQTT_Subscribe(MQTT_TOPIC_CONTROL) == MQTT_OK)
+                /* 只有当"已知状态"和"实际状态"不一致时，才可能需要处理 */
+                if (!g_device_status.wifi_connected)
                 {
-                    printf("  -> 订阅成功！\r\n");
+                    /* 状态变化：WiFi已断开 */
+                    state = CONN_ST_WIFI_LOST;
+                    action_taken = 1;
+                }
+                else if (!g_device_status.mqtt_connected)
+                {
+                    /* 状态变化：MQTT已断开（WiFi还在） */
+                    state = CONN_ST_MQTT_LOST;
+                    action_taken = 1;
                 }
                 
-                /* 重置重连计数 */
-                mqtt_reconnect_attempts = 0;
+                /* 每30秒才被动检查一次WiFi（不是每3秒！）
+                 * 只在"一切看起来正常"时才偶尔检查一下
+                 */
+                static uint32_t last_passive_check = 0;
+                if ((now - last_passive_check) >= 30000)
+                {
+                    last_passive_check = now;
+                    
+                    /* 每30秒才发一次AT确认，减少阻塞 */
+                    if (!ESP8266_IsConnected())
+                    {
+                        printf("\r\n[连接管理] 被动检测：WiFi已断开\r\n");
+                        g_device_status.wifi_connected = 0;
+                        g_esp8266_wifi_connected = 0;
+                        state = CONN_ST_WIFI_LOST;
+                        action_taken = 1;
+                    }
+                }
+                break;
             }
-            else
+            
+            /* ========================================
+               状态：WIFI_LOST - WiFi刚刚断开
+               ======================================== */
+            case CONN_ST_WIFI_LOST:
             {
-                printf("  -> MQTT重连失败\r\n");
+                printf("\r\n========================================\r\n");
+                printf("[连接管理] WiFi连接已丢失！\r\n");
+                printf("========================================\r\n");
+                
+                /* WiFi断开，MQTT必然也断了 */
+                if (g_mqtt_connected)
+                {
+                    MQTT_Disconnect();
+                    g_mqtt_connected = 0;
+                    g_device_status.mqtt_connected = 0;
+                }
+                
+                /* 重置计数，进入冷却等待 */
+                wifi_retry_count = 0;
+                wait_start_time = now;
+                state = CONN_ST_WIFI_WAIT_COOLDOWN;
+                action_taken = 1;
+                break;
             }
-        }
-    }
-    else
-    {
-        /* MQTT已连接，确保状态标志正确 */
-        if (!g_device_status.mqtt_connected)
-        {
-            g_device_status.mqtt_connected = 1;
+            
+            /* ========================================
+               状态：WIFI_WAIT_COOLDOWN - 等待WiFi重连冷却
+               ======================================== */
+            case CONN_ST_WIFI_WAIT_COOLDOWN:
+            {
+                /* 退避策略：
+                 * 0-2次:   等3秒
+                 * 3-9次:   等10秒
+                 * 10次以上: 等30秒
+                 */
+                uint32_t cooldown;
+                if (wifi_retry_count < 3)
+                    cooldown = 3000;
+                else if (wifi_retry_count < 10)
+                    cooldown = 10000;
+                else
+                    cooldown = 30000;
+                
+                if ((now - wait_start_time) >= cooldown)
+                {
+                    /* 冷却时间到，进入连接状态 */
+                    state = CONN_ST_WIFI_CONNECTING;
+                    action_taken = 1;
+                }
+                break;
+            }
+            
+            /* ========================================
+               状态：WIFI_CONNECTING - 正在连接WiFi
+               ======================================== */
+            case CONN_ST_WIFI_CONNECTING:
+            {
+                wifi_retry_count++;
+                
+                printf("\r\n[连接管理] 尝试WiFi重连 (第%d次)...\r\n", wifi_retry_count);
+                
+                if (ESP8266_ConnectAP(WIFI_SSID, WIFI_PASSWORD) == ESP8266_OK)
+                {
+                    /* WiFi连接成功！ */
+                    printf("  -> WiFi连接成功！IP: %s\r\n", ESP8266_GetIP());
+                    
+                    /* 更新状态 */
+                    g_device_status.wifi_connected = 1;
+                    g_esp8266_wifi_connected = 1;
+                    strncpy(g_device_status.ip_address, ESP8266_GetIP(), sizeof(g_device_status.ip_address) - 1);
+                    
+                    /* 【关键】WiFi连成功瞬间，立即切换到连接MQTT的状态
+                     * 不等下一个周期！
+                     */
+                    wifi_retry_count = 0;
+                    mqtt_retry_count = 0;
+                    state = CONN_ST_WIFI_CONNECTED;
+                    action_taken = 1;
+                }
+                else
+                {
+                    /* WiFi连接失败，回到等待冷却 */
+                    printf("  -> WiFi连接失败，稍后重试...\r\n");
+                    wait_start_time = now;
+                    state = CONN_ST_WIFI_WAIT_COOLDOWN;
+                    /* 不设置action_taken，让状态机停下来 */
+                }
+                break;
+            }
+            
+            /* ========================================
+               状态：WIFI_CONNECTED - WiFi刚连上，立即连MQTT
+               ======================================== */
+            case CONN_ST_WIFI_CONNECTED:
+            {
+                printf("\r\n[连接管理] WiFi已就绪，立即连接MQTT...\r\n");
+                
+                /* 【关键】立即连接MQTT，不等待下一个周期 */
+                if (MQTT_ConnectWithConfig(&g_mqtt_config) == MQTT_OK)
+                {
+                    printf("  -> MQTT连接成功！\r\n");
+                    
+                    /* 订阅控制主题 */
+                    if (MQTT_Subscribe(MQTT_TOPIC_CONTROL) == MQTT_OK)
+                    {
+                        printf("  -> 订阅控制主题成功！\r\n");
+                    }
+                    
+                    g_mqtt_connected = 1;
+                    g_device_status.mqtt_connected = 1;
+                    
+                    /* 全部连接成功，回到IDLE状态 */
+                    printf("\r\n========================================\r\n");
+                    printf("[连接管理] 所有连接已恢复正常！\r\n");
+                    printf("========================================\r\n");
+                    
+                    state = CONN_ST_IDLE;
+                    action_taken = 1;
+                }
+                else
+                {
+                    /* MQTT连接失败，切换到MQTT重连状态 */
+                    printf("  -> MQTT连接失败，进入MQTT重连流程...\r\n");
+                    g_mqtt_connected = 0;
+                    g_device_status.mqtt_connected = 0;
+                    
+                    /* 立即进入MQTT_LOST状态，不在此处阻塞重试 */
+                    state = CONN_ST_MQTT_LOST;
+                    action_taken = 1;
+                }
+                break;
+            }
+            
+            /* ========================================
+               状态：MQTT_LOST - MQTT刚刚断开（WiFi还在）
+               ======================================== */
+            case CONN_ST_MQTT_LOST:
+            {
+                printf("\r\n[连接管理] MQTT连接已丢失！\r\n");
+                
+                mqtt_retry_count = 0;
+                wait_start_time = now;
+                state = CONN_ST_MQTT_WAIT_COOLDOWN;
+                action_taken = 1;
+                break;
+            }
+            
+            /* ========================================
+               状态：MQTT_WAIT_COOLDOWN - 等待MQTT重连冷却
+               ======================================== */
+            case CONN_ST_MQTT_WAIT_COOLDOWN:
+            {
+                /* MQTT重连间隔：每5秒 */
+                if ((now - wait_start_time) >= 5000)
+                {
+                    state = CONN_ST_MQTT_CONNECTING;
+                    action_taken = 1;
+                }
+                break;
+            }
+            
+            /* ========================================
+               状态：MQTT_CONNECTING - 正在连接MQTT
+               ======================================== */
+            case CONN_ST_MQTT_CONNECTING:
+            {
+                /* 先确认WiFi还在（因为可能在等待期间WiFi又断了） */
+                if (!g_device_status.wifi_connected)
+                {
+                    printf("[连接管理] WiFi已断开，切换到WiFi重连流程\r\n");
+                    state = CONN_ST_WIFI_LOST;
+                    action_taken = 1;
+                    break;
+                }
+                
+                mqtt_retry_count++;
+                printf("\r\n[连接管理] 尝试MQTT重连 (第%d次)...\r\n", mqtt_retry_count);
+                
+                if (MQTT_ConnectWithConfig(&g_mqtt_config) == MQTT_OK)
+                {
+                    printf("  -> MQTT连接成功！\r\n");
+                    
+                    if (MQTT_Subscribe(MQTT_TOPIC_CONTROL) == MQTT_OK)
+                    {
+                        printf("  -> 订阅控制主题成功！\r\n");
+                    }
+                    
+                    g_mqtt_connected = 1;
+                    g_device_status.mqtt_connected = 1;
+                    mqtt_retry_count = 0;
+                    
+                    printf("\r\n[连接管理] MQTT连接已恢复！\r\n");
+                    state = CONN_ST_IDLE;
+                    action_taken = 1;
+                }
+                else
+                {
+                    printf("  -> MQTT连接失败，稍后重试...\r\n");
+                    wait_start_time = now;
+                    state = CONN_ST_MQTT_WAIT_COOLDOWN;
+                    /* 不设置action_taken */
+                }
+                break;
+            }
+            
+            default:
+                state = CONN_ST_IDLE;
+                break;
         }
     }
 }
